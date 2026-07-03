@@ -1,0 +1,319 @@
+#include <DHTesp.h>               // Thư viện DHTesp
+#include <Wire.h>                 // Thư viện giao tiếp I2C
+#include <LiquidCrystal_I2C.h>    // Thư viện LCD I2C
+
+// ====== KẾT NỐI FIREBASE (theo cách đã chạy thành công) ======
+#include <WiFi.h>                 // Thư viện Wi-Fi cho ESP32
+#include <FirebaseESP32.h>        // Thư viện Firebase Realtime Database (legacy token)
+
+// ---- Thông tin Firebase & Wi-Fi (thay bằng của bạn) ----
+#define FIREBASE_HOST "https://your-project-default-rtdb.firebaseio.com"  // URL Realtime Database
+#define FIREBASE_AUTH "YOUR_FIREBASE_DATABASE_SECRET"                     // Database Secret (legacy token)
+#define WIFI_SSID     "YOUR_WIFI_SSID"                                    // Tên Wi-Fi
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"                                // Mật khẩu Wi-Fi
+
+// ---- Đối tượng Firebase ----
+FirebaseData  fbdo;       // Đối tượng FirebaseData
+FirebaseAuth  auth;       // Đối tượng FirebaseAuth
+FirebaseConfig config;    // Đối tượng cấu hình Firebase
+unsigned long lastSendMillis = 0;            // Mốc thời gian lần gửi gần nhất
+#define FIREBASE_SEND_INTERVAL 1000          
+
+// Định nghĩa chân kết nối
+#define LED_PIN 27
+#define PIR_PIN 33
+#define LDR_PIN 34
+#define GAS_PIN 35
+#define BUZZER_PIN 13
+#define DHT_PIN 32                // Chân kết nối DHT
+#define RAIN_PIN 18             // Chân kết nối cảm biến mưa
+#define LED1_PIN 14
+// Định nghĩa các chân I2C
+#define SDA_PIN 21                // Chân SDA trên ESP32
+#define SCL_PIN 22                // Chân SCL trên ESP32
+
+// Cấu hình LCD I2C
+LiquidCrystal_I2C lcd(0x27, 20, 4);
+
+// Biến đối tượng cảm biến DHT
+DHTesp dht;
+
+// Task Handle
+TaskHandle_t Task1_Handle;
+TaskHandle_t Task2_Handle;
+TaskHandle_t Task3_Handle;
+TaskHandle_t FirebaseTask_Handle;   // Task xử lý Firebase
+
+// Semaphore để kích hoạt và quản lý các task
+SemaphoreHandle_t Task1Semaphore;
+SemaphoreHandle_t Task2Semaphore;
+SemaphoreHandle_t Task3Semaphore;
+SemaphoreHandle_t dataMutex;        // Bảo vệ dữ liệu dùng chung giữa các task
+
+// Biến lưu trạng thái
+float temperature = 0;
+float humidity = 0;
+int gasLevel = 0;
+bool motionDetected = false;    // Trạng thái chuyển động để đẩy lên Firebase
+bool rainAlertActive = false;   // Trạng thái cảnh báo mưa
+
+// Ngưỡng giá trị
+#define GAS_THRESHOLD 1250  // Đặt ngưỡng gas cho buzzer kêu
+#define LDR_THRESHOLD 350
+#define LED_OFF_DELAY 7000  // Thời gian LED sáng tự động tắt sau 7s
+
+// Cờ trạng thái để tránh lặp lại cảnh báo
+bool fireAlertActive = false;
+
+// Thời gian bật LED
+unsigned long ledOnTime = 0;
+bool ledOn = false;
+
+// Điều khiển LED từ xa qua Firebase (2 chiều)
+bool remoteLedOverride = false; // true = điều khiển bằng tay từ app, bỏ qua logic tự động
+bool remoteLedState = false;    // trạng thái LED do người dùng đặt trên app
+
+// ====== Kết nối Wi-Fi ======
+void connectWiFi() {
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.println("Đang kết nối Wi-Fi...");
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+    Serial.print(".");
+    delay(500);
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nĐã kết nối Wi-Fi!");
+    Serial.println("IP của ESP32: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\nKết nối Wi-Fi THẤT BẠI (chạy offline)");
+  }
+}
+
+// ====== Khởi tạo Firebase (legacy token - giống bản đã chạy thành công) ======
+void initFirebase() {
+  config.host = FIREBASE_HOST;                       
+  config.signer.tokens.legacy_token = FIREBASE_AUTH;  
+
+  Firebase.begin(&config, &auth); // Khởi tạo Firebase với cấu hình
+  Firebase.reconnectWiFi(true);
+  Serial.println("Firebase đã khởi tạo.");
+}
+
+// Task 1: Điều kiện trời tối + có chuyển động, LED sáng và hiển thị nhiệt độ/độ ẩm
+void Task1(void *pvParameters) {
+  for (;;) {
+    int ldrValue = analogRead(LDR_PIN); // Đọc giá trị từ cảm biến LDR
+    bool motion = digitalRead(PIR_PIN); // Đọc giá trị từ cảm biến PIR
+
+    // Nếu app bật điều khiển tay thì ưu tiên trạng thái từ Firebase
+    if (remoteLedOverride) {
+      digitalWrite(LED_PIN, remoteLedState ? HIGH : LOW);
+      ledOn = remoteLedState;
+      lcd.setCursor(0, 0);
+      lcd.print(remoteLedState ? "LED ON  (Remote) " : "LED OFF (Remote) ");
+    }
+    // Kiểm tra điều kiện: Trời tối (ldrValue < LDR_THRESHOLD) hoặc có chuyển động (motionDetected == HIGH)
+    else if ((ldrValue > LDR_THRESHOLD) || (motion == HIGH)) {
+      if (!ledOn) {
+        digitalWrite(LED_PIN, HIGH);  // Bật LED
+        ledOn = true;
+        ledOnTime = millis();  // Ghi lại thời gian bật LED
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("Motion or Dark! ");
+      }
+    }
+    else {
+      if (ledOn && (millis() - ledOnTime >= LED_OFF_DELAY)) {
+        digitalWrite(LED_PIN, LOW);  // Tắt LED sau 7s
+        ledOn = false;
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("LED OFF after 7s");
+      }
+    }
+
+    // Cập nhật thông số nhiệt độ và độ ẩm từ DHT11
+    TempAndHumidity dhtData = dht.getTempAndHumidity();
+
+    // Ghi dữ liệu dùng chung trong vùng bảo vệ bởi mutex
+    if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+      if (!isnan(dhtData.temperature) && !isnan(dhtData.humidity)) {
+        temperature = dhtData.temperature;
+        humidity = dhtData.humidity;
+      }
+      motionDetected = motion;
+      xSemaphoreGive(dataMutex);
+    }
+
+    // Hiển thị nhiệt độ và độ ẩm trên LCD
+    lcd.setCursor(0, 1);
+    lcd.print("Temp: ");
+    lcd.print(temperature);
+    lcd.print("C ");
+
+    lcd.setCursor(0, 2);
+    lcd.print("Humidity: ");
+    lcd.print(humidity);
+    lcd.print("% ");
+
+    vTaskDelay(100 / portTICK_PERIOD_MS); // Chờ 100ms
+  }
+}
+
+// Task 2: Cảnh báo cháy nổ, hiển thị chỉ số khí gas
+void Task2(void *pvParameters) {
+  for (;;) {
+    // Kiểm tra khí gas ngay lập tức và cảnh báo khi khí gas vượt ngưỡng
+    int gas = analogRead(GAS_PIN);
+
+    // Cập nhật gasLevel dùng chung trong vùng bảo vệ mutex
+    if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+      gasLevel = gas;
+      xSemaphoreGive(dataMutex);
+    }
+
+    if (gas > GAS_THRESHOLD && !fireAlertActive) {
+      fireAlertActive = true;  // Kích hoạt trạng thái cảnh báo
+      digitalWrite(BUZZER_PIN, HIGH);  // Buzzer kêu ngay lập tức
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("FIRE ALERT!      ");
+      lcd.setCursor(0, 1);
+      lcd.print("Gas: ");
+      lcd.print(gas);
+    }
+    else if (gas <= GAS_THRESHOLD && fireAlertActive) {
+      digitalWrite(BUZZER_PIN, LOW); // Tắt buzzer
+      fireAlertActive = false; // Kết thúc trạng thái cảnh báo
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Gas level normal ");
+      lcd.setCursor(0, 1);
+      lcd.print("Gas: ");
+      lcd.print(gas);
+    }
+
+    vTaskDelay(500 / portTICK_PERIOD_MS);  // Lặp lại sau mỗi 500ms
+  }
+}
+
+// Task 3: Cảnh báo mưa, hiển thị thông báo "Rain Alert"
+void Task3(void *pvParameters) {
+  for (;;) {
+    bool rainStatus = digitalRead(RAIN_PIN); // Kiểm tra cảm biến mưa
+
+    if (rainStatus == LOW && !rainAlertActive) {
+      rainAlertActive = true;
+      digitalWrite(LED1_PIN, HIGH); // Bật LED cảnh báo
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Rain Alert! ");
+      vTaskDelay(10000 / portTICK_PERIOD_MS);  // Hiển thị thông báo trong 10s
+      digitalWrite(LED1_PIN, LOW); // Tắt LED
+      lcd.clear();  // Xóa thông báo
+      rainAlertActive = false;
+    }
+
+    vTaskDelay(100 / portTICK_PERIOD_MS);  // Lặp lại mỗi 100ms
+  }
+}
+
+// ====== Task 4 - Đồng bộ dữ liệu với Firebase (2 chiều) ======
+void FirebaseTask(void *pvParameters) {
+  for (;;) {
+    // Chỉ chạy khi WiFi có mạng và đủ chu kỳ gửi
+    if (WiFi.status() == WL_CONNECTED &&
+        (millis() - lastSendMillis > FIREBASE_SEND_INTERVAL)) {
+      lastSendMillis = millis();
+
+      // 1) Lấy snapshot dữ liệu dùng chung (đọc trong vùng bảo vệ mutex)
+      float t, h; int g; bool motion;
+      if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+        t = temperature; h = humidity; g = gasLevel; motion = motionDetected;
+        xSemaphoreGive(dataMutex);
+      }
+
+      // 2) ĐẨY DỮ LIỆU LÊN Firebase (API giống bản đã chạy thành công)
+      if (Firebase.setFloat(fbdo, "/sensor/temperature", t))
+        Serial.println("Gửi nhiệt độ thành công!");
+      else
+        Serial.println("Lỗi gửi nhiệt độ: " + fbdo.errorReason());
+
+      Firebase.setFloat(fbdo, "/sensor/humidity", h);
+      Firebase.setInt  (fbdo, "/sensor/gas",      g);
+      Firebase.setBool (fbdo, "/sensor/motion",   motion);
+      Firebase.setBool (fbdo, "/status/fire_alert", fireAlertActive);
+      Firebase.setBool (fbdo, "/status/rain_alert", rainAlertActive);
+      Firebase.setBool (fbdo, "/status/led",        ledOn);
+
+      // 3) ĐỌC LỆNH ĐIỀU KHIỂN từ app (điều khiển LED từ xa)
+      if (Firebase.getBool(fbdo, "/control/led_manual"))
+        remoteLedOverride = fbdo.boolData();
+      if (Firebase.getBool(fbdo, "/control/led_state"))
+        remoteLedState = fbdo.boolData();
+
+      Serial.printf("[Firebase] T=%.1f H=%.1f Gas=%d | remote=%d/%d\n",
+                    t, h, g, remoteLedOverride, remoteLedState);
+    }
+
+    vTaskDelay(200 / portTICK_PERIOD_MS); // Nhường CPU cho các task khác
+  }
+}
+
+void setup() {
+  // Khởi tạo Serial Monitor
+  Serial.begin(115200);
+
+  // Khởi tạo cảm biến DHT
+  dht.setup(DHT_PIN, DHTesp::DHT11); // Cảm biến DHT11
+
+  // Khởi tạo LCD
+  Wire.begin(SDA_PIN, SCL_PIN); // Khởi tạo I2C với SDA và SCL
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+
+  // In thông báo khởi động lên Serial Monitor
+  Serial.println("System started. Initializing...");
+
+  // Khởi tạo chân đầu vào/ra
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(PIR_PIN, INPUT);
+  pinMode(LDR_PIN, INPUT);
+  pinMode(GAS_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(RAIN_PIN, INPUT);
+  pinMode(LED1_PIN, OUTPUT);
+
+  // Kết nối Wi-Fi + khởi tạo Firebase
+  connectWiFi();
+  initFirebase();
+
+  // Tạo semaphore cho các task
+  Task1Semaphore = xSemaphoreCreateBinary();
+  Task2Semaphore = xSemaphoreCreateBinary();
+  Task3Semaphore = xSemaphoreCreateBinary();
+  dataMutex      = xSemaphoreCreateMutex();   // Mutex bảo vệ dữ liệu chung
+
+  // Tạo Task 1: LED & Nhiệt độ (ưu tiên thấp nhất)
+  xTaskCreate(Task1, "Task1", 2048, NULL, 1, &Task1_Handle);
+
+  // Tạo Task 2: Cảnh báo gas (ưu tiên cao nhất)
+  xTaskCreate(Task2, "Task2", 2048, NULL, 3, &Task2_Handle);
+
+  // Tạo Task 3: Cảnh báo mưa (ưu tiên trung bình)
+  xTaskCreate(Task3, "Task3", 2048, NULL, 2, &Task3_Handle);
+
+  // Task 4 - Firebase (stack lớn vì dùng SSL/HTTPS)
+  xTaskCreate(FirebaseTask, "Firebase", 8192, NULL, 1, &FirebaseTask_Handle);
+
+  // Đảm bảo Task1 bắt đầu với semaphore để chạy
+  xSemaphoreGive(Task1Semaphore);
+}
+
+void loop() {
+  // Toàn bộ xử lý đã nằm trong các FreeRTOS task, loop để trống.
+  vTaskDelay(1000 / portTICK_PERIOD_MS);
+}
